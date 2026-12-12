@@ -1,8 +1,10 @@
 /* Host test for src/find on a small hand-made process image (no console memory needed): code that follows the
  * patterns find.c documents, and a live settings table reached through a data pointer. Checks every result of the
- * finders, and that they refuse a "current value" field that cannot be one.
+ * finders, that they refuse a "current value" field that cannot be one, and which state-file patches src/state.h
+ * believes.
  *   synthfind   (exit status 0 when everything is as expected) */
 #include "../src/find/find.h"
+#include "../src/state.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
@@ -120,6 +122,34 @@ int main(void)
     static const uint8_t PATCHED[13] = {0xb8, 0x02, 0x00, 0x00, 0x00, 0xe9, 0x26, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90};
     CHECK("patched bytes", memcmp(s.patched, PATCHED, sizeof PATCHED), 0);
     CHECK("original bytes", memcmp(s.orig, CODE_BYTES + 0x2a, 13), 0);
+
+    printf("state file (src/state.h): the finders' and the profiles' patches are believed, damaged ones are not\n");
+    vr_patch p = {s.key, s.value, s.patch_at, s.patch_len, {0}, {0}, s.stored, s.current};
+    memcpy(p.orig, s.orig, (size_t)s.patch_len);
+    memcpy(p.patched, s.patched, (size_t)s.patch_len);
+    CHECK("the finders' patch", state_sane(&p, VR_KEY_VRR), 1);
+    CHECK("... as the other setting", state_sane(&p, VR_KEY_MONITOR_TYPE), 0);
+    vr_patch p451 = PROFILES[0].p[0]; /* rel8 jmp; the profile writes no current value, the finders' is at +0x1b0 */
+    p451.current = PROFILES[0].table + 0x1b0;
+    CHECK("4.51's patch", state_sane(&p451, VR_KEY_VRR), 1);
+    CHECK("13.60's patch", state_sane(&PROFILES[1].p[0], VR_KEY_MONITOR_TYPE), 1);
+#define DAMAGED(change, what)                                                                                          \
+    do {                                                                                                               \
+        vr_patch q = p;                                                                                                \
+        change;                                                                                                        \
+        CHECK("damaged: " what, state_sane(&q, VR_KEY_VRR), 0);                                                        \
+    } while (0)
+    DAMAGED(q.value = 3, "a value other than 2");
+    DAMAGED(q.patch_len = 0, "no patch length");
+    DAMAGED(q.patch_len = VR_MAX_PATCH + 1, "a patch longer than the arrays");
+    DAMAGED(q.current = 0, "no current value");
+    DAMAGED(q.current = q.stored, "current not after stored");
+    DAMAGED(q.current = q.stored + STATE_GAP_MAX + 4, "current far from stored");
+    DAMAGED(q.patched[0] = 0xcc, "patched bytes not mov eax");
+    DAMAGED(q.patched[1] = 3, "patched bytes load another value");
+    DAMAGED(q.patched[5] = 0xcc, "patched bytes without the jmp");
+    DAMAGED(q.patched[12] = 0xcc, "patched padding not nops");
+    DAMAGED(q.orig[6] = 0x90, "original bytes without mov edi,key");
 
     static const struct {
         uint32_t field;

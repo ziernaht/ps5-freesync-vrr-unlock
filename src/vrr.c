@@ -12,6 +12,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,10 +21,12 @@
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/types.h>
+#include <sys/user.h>
 #include <unistd.h>
 #include <ps5/kernel.h>
 #include "find/find.h"
 #include "profiles.h"
+#include "state.h"
 #include "lfc/lfcd.h"
 
 int probe_dump(pid_t pid); /* probe.c */
@@ -50,10 +53,11 @@ void say(const char *fmt, ...)
         va_start(a, fmt);
         vfprintf(g_out, fmt, a);
         va_end(a);
-        fflush(g_out);
     }
-    fflush(stdout);
 }
+/* one write per line, not one per say() call (hx() and probe.c's hexdump() call it once per byte); a hard crash can
+ * lose an unfinished line. A size is given because not every libc takes 0. */
+static void line_buffered(FILE *f) { setvbuf(f, NULL, _IOLBF, BUFSIZ); }
 
 typedef struct notify_request {
     char useless1[45];
@@ -87,18 +91,32 @@ static void fail(void)
 /* ---- the SceSysAvControl process ---- */
 static pid_t g_pid;
 
+/* the lowest pid whose process name contains `name`, -1 if none: one reading of the process list */
 static pid_t find_pid(const char *name)
 {
-    for (pid_t p = 1; p < 4096; p++) {
-        int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, p};
-        unsigned char kp[2048];
-        size_t len = sizeof kp;
-        if (sysctl(mib, 4, kp, &len, NULL, 0) || len < 0x1bf + 20)
-            continue;
-        if (strstr((const char *)kp + 0x1bf, name))
-            return p;
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
+    size_t len = 0;
+    if (sysctl(mib, 4, NULL, &len, NULL, 0) || !len)
+        return -1;
+    len += len / 4; /* processes can start between the two calls */
+    unsigned char *buf = malloc(len);
+    if (!buf || sysctl(mib, 4, buf, &len, NULL, 0)) {
+        free(buf);
+        return -1;
     }
-    return -1;
+    pid_t found = -1;
+    for (size_t o = 0; o + sizeof(int) <= len;) {
+        const struct kinfo_proc *ki = (const struct kinfo_proc *)(buf + o);
+        const int ss = ki->ki_structsize;
+        if (ss <= 0 || (size_t)ss > len - o)
+            break;
+        if ((size_t)ss >= offsetof(struct kinfo_proc, ki_comm) + sizeof ki->ki_comm && strstr(ki->ki_comm, name) &&
+            (found < 0 || ki->ki_pid < found))
+            found = ki->ki_pid;
+        o += (size_t)ss;
+    }
+    free(buf);
+    return found;
 }
 static uint32_t rd(uint64_t a) { uint32_t v = 0xdeadbeef; kernel_proc_copyout(g_pid, a, &v, 4); return v; }
 
@@ -265,7 +283,7 @@ static int state_load(uint16_t fw, vr_saved *s, int max)
 }
 static int state_save(uint16_t fw, const vr_saved *s, int n)
 {
-    mkdir(STATEDIR, 0777);
+    mkdir(STATEDIR, 0755);
     FILE *f = fopen(STATE, "w");
     if (!f)
         return -1;
@@ -493,11 +511,14 @@ static void resident(int lfc, int watching)
 
 int main(void)
 {
+    line_buffered(stdout);
     /* sent again while vrr-on runs with LFC: that one turns LFC off (or back on) and says so; VRR stays on */
     if (!CHECK && lfc_toggle_running())
         return 0;
     struct stat lst;
     g_out = fopen(LOG, CHECK || (!stat(LOG, &lst) && lst.st_size > LOG_MAX) ? "w" : "a");
+    if (g_out)
+        line_buffered(g_out);
     const uint32_t fwfull = kernel_get_fw_version();
     const uint16_t fw = fwfull >> 16;
     say("\nps5-vrr-unlock %s | firmware %#010x\n", CHECK ? "probe" : "on", fwfull);
@@ -539,8 +560,12 @@ int main(void)
             say("  no profile for this firmware: %s\n", CHECK ? "running the finders" : "using the finders (untested firmware)");
         nplan = state_load(fw, plan, 2);
         for (int i = 0; i < nplan; i++)
-            if (rd(plan[i].p.stored - 4) != plan[i].p.key || code_state(&plan[i].p) < 0)
+            if (!state_sane(&plan[i].p, key)) {
+                say("  " STATE " fails the sanity check, ignoring it\n");
+                nplan = 0;
+            } else if (rd(plan[i].p.stored - 4) != plan[i].p.key || code_state(&plan[i].p) < 0) {
                 nplan = 0; /* stale (another firmware build?): find again */
+            }
         if (nplan)
             say("  using what an earlier run found (" STATE ")\n");
     }
