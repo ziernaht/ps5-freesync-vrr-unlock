@@ -24,6 +24,7 @@
 #include <ps5/kernel.h>
 #include "find/find.h"
 #include "profiles.h"
+#include "lfc/lfcd.h"
 
 int probe_dump(pid_t pid); /* probe.c */
 
@@ -35,6 +36,7 @@ int probe_dump(pid_t pid); /* probe.c */
 #define STATEDIR "/data/ps5-vrr-unlock"
 #define STATE STATEDIR "/state.txt"
 #define CHUNK 0x10000
+#define LOG_MAX (256 * 1024) /* the "on" report is appended to on every run (autoloaders): start over past this */
 
 static FILE *g_out;
 void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -70,7 +72,17 @@ static void notify(const char *fmt, ...)
     say("  [notification] %s\n", req.message);
     (void)sceKernelSendNotificationRequest(0, &req, sizeof req, 0);
 }
-#define FAIL_MSG "VRR: could not apply.\nNothing or only part was changed; reboot to be safe."
+/* a failure says whether this run changed anything (g_wrote): only then is a reboot needed before trying again */
+static int g_wrote;
+static void fail(void)
+{
+    if (CHECK)
+        notify("VRR probe: could not run.\nNothing changed. Details: %s", LOG);
+    else if (g_wrote)
+        notify("VRR: could not apply.\nPart was changed: reboot before trying again. Details: %s", LOG);
+    else
+        notify("VRR: could not apply.\nNothing changed. Details: %s", LOG);
+}
 
 /* ---- the SceSysAvControl process ---- */
 static pid_t g_pid;
@@ -158,6 +170,7 @@ static int set_code(const vr_patch *p, int on)
     int prot = kernel_get_vmem_protection(g_pid, page, span);
     if (prot < 0) { say("    code: cannot read protection, NOT writing\n"); return -1; }
     if (kernel_mprotect(g_pid, page, span, prot | 2)) { say("    code: mprotect failed, NOT writing\n"); return -1; }
+    g_wrote = 1;
     const int rc = kernel_proc_copyin(g_pid, want, p->patch_at, p->patch_len);
     const int rc2 = kernel_mprotect(g_pid, page, span, prot);
     kernel_proc_copyout(g_pid, p->patch_at, cur, p->patch_len);
@@ -172,6 +185,7 @@ static int set_val(const char *what, uint64_t a, uint32_t v)
     const uint32_t cur = rd(a);
     if (cur == v) { say("    %s already %u\n", what, v); return 0; }
     if (cur > 2) { say("    %s is %u (unexpected), NOT writing\n", what, cur); return -1; }
+    g_wrote = 1;
     const int rc = kernel_proc_copyin(g_pid, &v, a, 4);
     say("    %s %u -> %u rc=%d (readback %u)\n", what, cur, v, rc, rd(a));
     return (rc || rd(a) != v) ? -1 : 0;
@@ -281,7 +295,7 @@ static int discover(uint32_t key, uint32_t value, vr_setting *out, vr_table *t)
     static vr_region rg[256];
     const int nr = regions(rg, 256);
     if (nr <= 0) { say("  memory map: failed\n"); return -1; }
-    const vr_mem mem = {proc_read, NULL, rg, nr > VR_MAX_REGIONS ? VR_MAX_REGIONS : nr};
+    const vr_mem mem = {proc_read, NULL, rg, nr}; /* vr_open keeps at most VR_MAX_REGIONS code and data regions each */
     vr_ctx *c = vr_open(&mem, logv);
     if (!c) { say("  finders: could not read the process\n"); return -1; }
     int rc = vr_find_table(c, t);
@@ -308,24 +322,188 @@ static int discover(uint32_t key, uint32_t value, vr_setting *out, vr_table *t)
     return rc;
 }
 
-static void monitor(uint64_t sink, int *fs, int *hdmi)
+/* ---- the display: the monitor record SceSysAvControl keeps (profile firmware only) ----
+ * +0x365 bit 0: FreeSync, +0x366 / +0x367: its range in Hz; +0x368: HDMI 2.1 VRR, +0x36a / +0x36c (16-bit): its range
+ * in Hz (4.51: what the service logs as "VRR(min - max)"; checked for sense before it is shown) */
+#define MON_AT 0x365
+#define MON_LEN 9
+typedef struct {
+    int fs, hdmi;          /* 1: the display has FreeSync / HDMI 2.1 VRR */
+    int fs_lo, fs_hi;      /* FreeSync range (0: unknown) */
+    int hdmi_lo, hdmi_hi;  /* HDMI 2.1 VRR range (0: unknown) */
+} mon_t;
+
+static int mon_read(uint64_t sink, uint8_t raw[MON_LEN])
 {
-    uint8_t sk[4] = {0};
-    kernel_proc_copyout(g_pid, sink + 0x365, sk, 4);
-    *fs = sk[0] & 1;
-    *hdmi = sk[3] != 0;
-    say("  monitor: FreeSync %d (%u-%u Hz) HDMI 2.1 VRR %d\n", *fs, sk[1], sk[2], *hdmi);
+    memset(raw, 0, MON_LEN);
+    return kernel_proc_copyout(g_pid, sink + MON_AT, raw, MON_LEN);
+}
+
+static int sane(int lo, int hi) { return lo > 0 && hi > lo && hi <= 500; }
+
+static mon_t mon_parse(const uint8_t raw[MON_LEN])
+{
+    mon_t m = {raw[0] & 1, raw[3] != 0, raw[1], raw[2], raw[5] | raw[6] << 8, raw[7] | raw[8] << 8};
+    if (!sane(m.fs_lo, m.fs_hi))
+        m.fs_lo = m.fs_hi = 0;
+    if (!sane(m.hdmi_lo, m.hdmi_hi))
+        m.hdmi_lo = m.hdmi_hi = 0;
+    return m;
+}
+
+/* "FreeSync 48-165 Hz", "HDMI 2.1 VRR 48-120 Hz", "FreeSync" ... ("" for a display without VRR) */
+static void mon_name(const mon_t *m, char *buf, size_t n)
+{
+    if (m->fs && m->fs_lo)
+        snprintf(buf, n, "FreeSync %d-%d Hz", m->fs_lo, m->fs_hi);
+    else if (m->hdmi && m->hdmi_lo)
+        snprintf(buf, n, "HDMI 2.1 VRR %d-%d Hz", m->hdmi_lo, m->hdmi_hi);
+    else
+        snprintf(buf, n, "%s", m->fs ? "FreeSync" : m->hdmi ? "HDMI 2.1 VRR" : "");
+}
+
+static mon_t monitor(uint64_t sink)
+{
+    uint8_t raw[MON_LEN];
+    mon_read(sink, raw);
+    const mon_t m = mon_parse(raw);
+    say("  monitor: FreeSync %d (%u-%u Hz) HDMI 2.1 VRR %d (%d-%d Hz)\n", m.fs, raw[1], raw[2], m.hdmi,
+        raw[5] | raw[6] << 8, raw[7] | raw[8] << 8);
+    return m;
+}
+
+/* After VRR is on: stay resident and say so when the display changes (another monitor, input or cable). One watcher
+ * per boot: its pid is in watch.pid, checked against the live process (every payload is named payload.elf, so the
+ * pid matters). /data/ps5-vrr-unlock/nowatch turns it off. Reads 9 bytes a second and writes nothing; a change counts
+ * once it has held for two readings (the record moves during an HDMI handshake). */
+#define NOWATCH STATEDIR "/nowatch"
+#define WATCHPID STATEDIR "/watch.pid"
+/* the process name of a pid ("" if there is none) */
+static void proc_name(pid_t p, char *buf, size_t n)
+{
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, p};
+    unsigned char kp[2048];
+    size_t len = sizeof kp;
+    buf[0] = 0;
+    if (!sysctl(mib, 4, kp, &len, NULL, 0) && len >= 0x1bf + 20)
+        snprintf(buf, n, "%.19s", (const char *)kp + 0x1bf);
+}
+/* 1 when an earlier watcher (a live process of our name, pid in WATCHPID) still runs */
+static int watcher_running(void)
+{
+    FILE *f = fopen(WATCHPID, "r");
+    int pid = 0;
+    if (!f)
+        return 0;
+    if (fscanf(f, "%d", &pid) != 1)
+        pid = 0;
+    fclose(f);
+    if (pid <= 0 || pid == getpid())
+        return 0;
+    char me[24], it[24];
+    proc_name(getpid(), me, sizeof me);
+    proc_name(pid, it, sizeof it);
+    return it[0] && !strcmp(me, it);
+}
+/* let the sender's connection close: the payload keeps running */
+static void detach(void)
+{
+    fflush(stdout);
+    const int nul = open("/dev/null", O_RDWR);
+    if (nul >= 0) {
+        dup2(nul, 0), dup2(nul, 1), dup2(nul, 2);
+        if (nul > 2)
+            close(nul);
+    }
+}
+static uint64_t w_sink;
+static uint8_t w_shown[MON_LEN], w_last[MON_LEN];
+/* 1 = this payload is the display watcher (watch_tick once a second from now on) */
+static int watch_start(uint64_t sink, const uint8_t first[MON_LEN])
+{
+    struct stat st;
+    if (!stat(NOWATCH, &st)) {
+        say("  display watch: off (" NOWATCH ")\n");
+        return 0;
+    }
+    if (watcher_running()) {
+        say("  display watch: already running\n");
+        return 0;
+    }
+    mkdir(STATEDIR, 0755);
+    FILE *pf = fopen(WATCHPID, "w");
+    if (pf) {
+        fprintf(pf, "%d\n", getpid());
+        fclose(pf);
+    }
+    char me[24];
+    proc_name(getpid(), me, sizeof me);
+    say("  display watch: on (pid %d, %s)\n", getpid(), me);
+    w_sink = sink;
+    memcpy(w_shown, first, MON_LEN);
+    memcpy(w_last, first, MON_LEN);
+    return 1;
+}
+/* one reading, about once a second; 0 = stop watching */
+static int watch_tick(void)
+{
+    uint8_t now[MON_LEN];
+    if (mon_read(w_sink, now)) {
+        say("  display watch: SceSysAvControl unreadable, stopping\n");
+        return 0;
+    }
+    const int held = !memcmp(now, w_last, MON_LEN);
+    memcpy(w_last, now, MON_LEN);
+    if (!held || !memcmp(now, w_shown, MON_LEN))
+        return 1;
+    memcpy(w_shown, now, MON_LEN);
+    const mon_t m = mon_parse(now);
+    char name[48];
+    mon_name(&m, name, sizeof name);
+    say("  display watch: changed, now FreeSync %d HDMI 2.1 VRR %d (%s)\n", m.fs, m.hdmi, name[0] ? name : "no VRR");
+    if (name[0])
+        notify("VRR on (%s).", name);
+    else
+        notify("VRR: this display reports no FreeSync or HDMI 2.1 VRR.\nTurn FreeSync on in the monitor's own menu if it has it.");
+    return 1;
+}
+
+/* LFC (low framerate compensation, src/lfc): below the VRR range, frames repeat evenly. 1 = started */
+static int lfc_begin(void)
+{
+    const int lrc = lfc_start();
+    say("  LFC: %s\n", !lrc ? "on (log /data/vrr-lfcd.txt)"
+                      : lrc > 0 ? "off, Sony's own LFC used (/data/ps5-vrr-unlock/lfc-native)"
+                                : "register check failed, not running");
+    return !lrc;
+}
+/* stays resident: LFC and the display watch, in one loop (either may be off) */
+static void resident(int lfc, int watching)
+{
+    if (lfc || watching)
+        detach();
+    if (lfc)
+        lfc_run(watching ? watch_tick : NULL);
+    else
+        while (watching) {
+            sleep(1);
+            watching = watch_tick();
+        }
 }
 
 int main(void)
 {
-    g_out = fopen(LOG, CHECK ? "w" : "a");
+    /* sent again while vrr-on runs with LFC: that one turns LFC off (or back on) and says so; VRR stays on */
+    if (!CHECK && lfc_toggle_running())
+        return 0;
+    struct stat lst;
+    g_out = fopen(LOG, CHECK || (!stat(LOG, &lst) && lst.st_size > LOG_MAX) ? "w" : "a");
     const uint32_t fwfull = kernel_get_fw_version();
     const uint16_t fw = fwfull >> 16;
     say("\nps5-vrr-unlock %s | firmware %#010x\n", CHECK ? "probe" : "on", fwfull);
     g_pid = find_pid("SceSysAvControl");
     say("  SceSysAvControl pid %d\n", g_pid);
-    if (g_pid < 0) { say("  not found, NOTHING written\n"); notify(FAIL_MSG); return 1; }
+    if (g_pid < 0) { say("  not found, NOTHING written\n"); fail(); return 1; }
 
     const vr_profile *pf = NULL;
     for (size_t i = 0; i < sizeof PROFILES / sizeof PROFILES[0]; i++)
@@ -334,19 +512,31 @@ int main(void)
     const uint32_t key = fw < 0x0502 ? VR_KEY_VRR : VR_KEY_MONITOR_TYPE;
 
     vr_saved plan[2];
-    int nplan = 0;
+    int nplan = 0, mismatch = 0;
     if (pf) {
         say("  profile: %s\n", pf->tested);
-        if (rd(pf->table) != VR_KEY_FIRST) { say("  settings table not at %#lx, NOTHING written\n", (unsigned long)pf->table); notify(FAIL_MSG); return 1; }
-        for (int i = 0; i < pf->npatch; i++) {
+        /* another build of the same firmware version can move things: then the profile is not used, the finders are */
+        const char *bad = rd(pf->table) != VR_KEY_FIRST ? "the settings table is not where the profile has it" : NULL;
+        for (int i = 0; !bad && i < pf->npatch; i++) {
             const vr_patch *p = &pf->p[i];
-            if (rd(p->stored - 4) != p->key) { say("  key %#x not at %#lx, NOTHING written\n", p->key, (unsigned long)(p->stored - 4)); notify(FAIL_MSG); return 1; }
+            if (rd(p->stored - 4) != p->key)
+                bad = "a key is not where the profile has it";
+            else if (code_state(p) < 0)
+                bad = "the code is not what the profile expects";
             plan[nplan].p = *p;
             plan[nplan].stored0 = plan[nplan].current0 = 0;
             nplan++;
         }
-    } else {
-        say("  no profile for this firmware: %s\n", CHECK ? "running the finders" : "using the finders (untested firmware)");
+        if (bad) {
+            mismatch = 1;
+            say("  profile does not match this console (%s): %s\n", bad, CHECK ? "running the finders" : "using the finders instead");
+            pf = NULL;
+            nplan = 0;
+        }
+    }
+    if (!pf) {
+        if (!mismatch)
+            say("  no profile for this firmware: %s\n", CHECK ? "running the finders" : "using the finders (untested firmware)");
         nplan = state_load(fw, plan, 2);
         for (int i = 0; i < nplan; i++)
             if (rd(plan[i].p.stored - 4) != plan[i].p.key || code_state(&plan[i].p) < 0)
@@ -372,10 +562,8 @@ int main(void)
                     st == 1 ? "patched (VRR on)" : st == 0 ? "original" : "UNEXPECTED", rd(plan[i].p.stored),
                     plan[i].p.current ? rd(plan[i].p.current) : 0);
             }
-            if (pf && pf->sink) {
-                int fs, hdmi;
-                monitor(pf->sink, &fs, &hdmi);
-            }
+            if (pf && pf->sink)
+                monitor(pf->sink);
             int on_now = 0;
             for (int i = 0; i < nplan; i++)
                 on_now |= code_state(&plan[i].p) == 1;
@@ -398,21 +586,28 @@ int main(void)
         plan[0].stored0 = rd(s.stored);
         plan[0].current0 = rd(s.current);
         nplan = 1;
-        if (state_save(fw, plan, nplan)) { say("  cannot write " STATE ", NOTHING written\n"); notify(FAIL_MSG); return 1; }
+        if (state_save(fw, plan, nplan)) { say("  cannot write " STATE ", NOTHING written\n"); fail(); return 1; }
     }
 
     /* the monitor (known only with a profile) */
-    int fs = -1, hdmi = -1;
+    mon_t mon = {-1, -1, 0, 0, 0, 0};
     if (pf && pf->sink)
-        monitor(pf->sink, &fs, &hdmi);
+        mon = monitor(pf->sink);
+    const int fs = mon.fs, hdmi = mon.hdmi;
     if (fs == 0 && hdmi == 0) {
         say("  this display reports no VRR, NOTHING written\n");
-        notify("VRR: this display reports no VRR (FreeSync / HDMI 2.1 VRR).\nNothing changed.");
+        notify("VRR: this display reports no FreeSync or HDMI 2.1 VRR.\nTurn FreeSync on in the monitor's own menu and try again. "
+               "Nothing changed.");
         return 1;
     }
     if (fw >= 0x0502 && fs == 0 && hdmi == 1) {
-        say("  HDMI 2.1 VRR display: the system's own VRR setting works, NOTHING written\n");
-        notify("VRR: this display has HDMI 2.1 VRR.\nUse Settings > Screen and Video > VRR.");
+        say("  HDMI 2.1 VRR display: the system's own VRR setting works, NOTHING written for VRR\n");
+        /* Sony's VRR, but LFC can still help (firmware without its own LFC) */
+        const int lfc = lfc_begin();
+        notify("VRR: this display has HDMI 2.1 VRR%s.\nUse Settings > Screen and Video > Video Output > VRR.", lfc ? " (+ LFC)" : "");
+        resident(lfc, 0);
+        if (g_out)
+            fclose(g_out);
         return 0;
     }
 
@@ -421,15 +616,33 @@ int main(void)
         say("  key %#x:\n", p->key);
         if (set_code(p, 1) || set_val("stored value", p->stored, p->value) ||
             (p->current && set_val("current value", p->current, p->value))) {
-            notify(FAIL_MSG);
+            fail();
             return 1;
         }
     }
-    if (pf && pf->kflag)
-        set_kflag(pf->kflag, 7);
+    /* without the kernel flag (4.51) a game may only get VRR from its second launch */
+    const int kflag_ok = !(pf && pf->kflag) || !set_kflag(pf->kflag, 7);
 
     /* a game that is already running keeps the video mode it opened with: it needs a restart to get VRR */
-    notify("VRR on%s.\nLaunch your game (restart it if it's already running).", pf ? "" : " (untested firmware)");
+    char what[64] = "", name[48] = "";
+    if (!pf)
+        snprintf(what, sizeof what, " (untested firmware)");
+    else {
+        mon_name(&mon, name, sizeof name);
+        if (name[0])
+            snprintf(what, sizeof what, " (%s)", name);
+    }
+    const int lfc = lfc_begin();
+    notify("VRR on%s%s.\n%s", what, lfc ? " + LFC" : "",
+           kflag_ok ? "Launch your game (restart it if it's already running)."
+                    : "Launch your game; if VRR is not active, restart the game once.");
+    int watching = 0;
+    if (pf && pf->sink) {
+        uint8_t raw[MON_LEN];
+        if (!mon_read(pf->sink, raw))
+            watching = watch_start(pf->sink, raw);
+    }
+    resident(lfc, watching);
     if (g_out)
         fclose(g_out);
     return 0;

@@ -106,6 +106,7 @@ vr_ctx *vr_open(const vr_mem *m, vr_logf log)
             b->insn = calloc(b->size / 8 + 1, 1);
             b->target = calloc(b->size / 8 + 1, 1);
             if (!b->insn || !b->target) {
+                c->ncode++; /* so vr_close frees this region too */
                 vr_close(c);
                 return NULL;
             }
@@ -334,6 +335,11 @@ int vr_find_setting(vr_ctx *c, const vr_table *t, uint32_t key, uint32_t value, 
     }
     if (!nfield)
         return LOG("  find %#x: field not found\n", key), -1;
+    /* the cmp's base register is not tied to the table, so check what the field must look like: the current values
+     * follow the table (4.51: +0x1b0 after 0x160 bytes, 13.60: +0x2e4 after 0x280), one aligned u32 each, in the
+     * table's own data region */
+    if ((s->field & 3) || s->field < (uint32_t)t->n * 0x10 || !data_at(c, t->addr, (size_t)s->field + 4))
+        return LOG("  find %#x: field %#x is not after the table in its region\n", key, s->field), -1;
     s->current = t->addr + s->field;
 
     /* 3. the read: mov edi,key; jmp READ */

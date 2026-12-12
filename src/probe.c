@@ -2,7 +2,8 @@
  * memory, for adding a firmware the finders don't understand. Written through say() into the probe's report; the
  * memory copy goes to DUMPDIR (<start address>-p<protection>.bin per region, plus map.txt). The report has:
  *  - SceSysAvControl's memory map;
- *  - every place its code loads the /VIDEOOUT/vrr key id (0x0A720000), with the bytes around it;
+ *  - every place its code loads the /VIDEOOUT/vrr or vrr_monitor_type key id (0x0A720000, 0x0A730000), with the
+ *    bytes around it;
  *  - its video settings table: every entry with its name, and the words right after the table;
  *  - every EDID found in its memory (with the bytes around it);
  *  - the strings in its memory that name VRR, FreeSync or adaptive sync. */
@@ -18,8 +19,10 @@
 #include <ps5/kernel.h>
 
 #define KEY_VRR 0x0A720000u
+#define KEY_MONITOR_TYPE 0x0A730000u /* the setting vrr-on changes on 5.02 and later */
 #define DUMPDIR "/data/vrr-probe"
 #define CHUNK 0x10000
+#define OVERLAP 0x40 /* the scan reads this much past each chunk, so a match across two chunks is not missed */
 #define MAX_CODE_HITS 32
 #define MAX_STR_HITS 80
 #define MAX_TABLES 8
@@ -100,7 +103,7 @@ int probe_dump(pid_t pid)
     FILE *map = fopen(DUMPDIR "/map.txt", "w");
     if (map)
         fprintf(map, "firmware %#010x SceSysAvControl pid %d\n", fw, pid);
-    static uint8_t buf[CHUNK + 16];
+    static uint8_t buf[CHUNK + OVERLAP];
     uint64_t total = 0;
     int ndumped = 0;
     for (int r = 0; r < nr; r++) {
@@ -139,20 +142,31 @@ int probe_dump(pid_t pid)
 
     /* one pass: key loads in code, the settings table, EDIDs, strings */
     uint64_t code_hits[MAX_CODE_HITS], tables[MAX_TABLES], edids[MAX_EDID];
+    uint32_t code_keys[MAX_CODE_HITS];
     int ncode = 0, ntab = 0, nedid = 0, nstr = 0;
     static const uint8_t EDID_HDR[8] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00};
     for (int r = 0; r < nr; r++) {
         if (!(rg[r].prot & 5) || rg[r].e - rg[r].s > 0x8000000)
             continue;
+        uint64_t str_end = 0; /* the end of the last string reported (it can run into the next chunk) */
         for (uint64_t a = rg[r].s; a < rg[r].e; a += CHUNK) {
-            const size_t n = (rg[r].e - a) < CHUNK ? (size_t)(rg[r].e - a) : CHUNK;
-            if (kernel_proc_copyout(pid, a, buf, n))
-                break;
-            for (size_t i = 0; i + 16 <= n; i++) {
-                if ((rg[r].prot & 4) && buf[i] == 0x00 && buf[i + 1] == 0x00 && buf[i + 2] == 0x72 &&
-                    buf[i + 3] == 0x0a && ncode < MAX_CODE_HITS && i >= 1)
+            /* matches start in [a, a + CHUNK); the OVERLAP bytes after it are read so they can end past it */
+            const size_t step = (rg[r].e - a) < CHUNK ? (size_t)(rg[r].e - a) : CHUNK;
+            size_t n = (rg[r].e - a) < CHUNK + OVERLAP ? (size_t)(rg[r].e - a) : CHUNK + OVERLAP;
+            if (kernel_proc_copyout(pid, a, buf, n)) {
+                if (n == step || kernel_proc_copyout(pid, a, buf, step))
+                    continue; /* unreadable: skip this chunk, not the rest of the region */
+                n = step;
+            }
+            for (size_t i = 0; i < step && i + 16 <= n; i++) {
+                if ((rg[r].prot & 4) && buf[i] == 0x00 && buf[i + 1] == 0x00 && (buf[i + 2] == 0x72 || buf[i + 2] == 0x73) &&
+                    buf[i + 3] == 0x0a && ncode < MAX_CODE_HITS && a + i > rg[r].s) {
+                    code_keys[ncode] = buf[i + 2] == 0x72 ? KEY_VRR : KEY_MONITOR_TYPE;
                     code_hits[ncode++] = a + i - 1;
+                }
                 if (rg[r].prot & 4)
+                    continue;
+                if (a + i < str_end)
                     continue;
                 if ((i & 3) == 0 && i + 0x24 <= n && ntab < MAX_TABLES) {
                     uint32_t k0, k1, k2;
@@ -178,18 +192,19 @@ int probe_dump(pid_t pid)
                             say("\n== strings with \"vrr\", \"freesync\" or \"adaptive\"\n");
                         say("  %#011lx  \"%s\"\n", (unsigned long)(a + b0), s);
                         nstr++;
-                        i = b0 + k;
+                        str_end = a + b0 + k;
                     }
                 }
             }
         }
     }
 
-    say("\n== code loading the key %#x: %d place(s) (the line marked > holds the instruction)\n", KEY_VRR, ncode);
+    say("\n== code loading the key %#x (vrr) or %#x (vrr_monitor_type): %d place(s) (the line marked > holds the "
+        "instruction)\n", KEY_VRR, KEY_MONITOR_TYPE, ncode);
     for (int h = 0; h < ncode; h++) {
         uint8_t op = 0;
         kernel_proc_copyout(pid, code_hits[h], &op, 1);
-        say("  #%d at %#lx (the byte before the key: %02x)\n", h, (unsigned long)code_hits[h], op);
+        say("  #%d at %#lx: key %#x (the byte before the key: %02x)\n", h, (unsigned long)code_hits[h], code_keys[h], op);
         hexdump(pid, (code_hits[h] & ~0xfUL) - 0x60, 0x60);
         say("  > ");
         hexdump(pid, code_hits[h] & ~0xfUL, 0x10);

@@ -127,7 +127,7 @@ int lde_len(const uint8_t *p, size_t n)
             imm = 1;
         else if ((op <= 0x3f && (op & 7) == 5) || op == 0x68 || op == 0x69 || op == 0x81 || op == 0xa9 ||
                  op == 0xc7)
-            imm = op16 ? 2 : 4;
+            imm = op16 && !rexw ? 2 : 4; /* REX.W wins over 66: imm32 */
         else if (op == 0xe8 || op == 0xe9)
             imm = 4;
         else if (op >= 0xb8 && op <= 0xbf)
@@ -142,7 +142,7 @@ int lde_len(const uint8_t *p, size_t n)
             if (i >= n)
                 return 0;
             if (((p[i] >> 3) & 7) < 2)
-                imm = op == 0xf6 ? 1 : (op16 ? 2 : 4);
+                imm = op == 0xf6 ? 1 : (op16 && !rexw ? 2 : 4);
         }
         if (op == 0x82 || op == 0x9a || op == 0xd4 || op == 0xd5 || op == 0xd6 || op == 0xea)
             return 0;

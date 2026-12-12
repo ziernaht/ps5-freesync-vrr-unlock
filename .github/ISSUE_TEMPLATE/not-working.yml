@@ -1,0 +1,52 @@
+name: Not working
+description: VRR doesn't turn on, or vrr-on / vrr-probe reports a problem
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before opening: check the Troubleshooting section of the README.
+        Then send `vrr-probe.elf` (read-only) and copy its report from `/data/vrr-probe.txt`.
+        **Don't attach the `/data/vrr-probe/` folder**: it is a copy of Sony's code. Send it only if asked, privately.
+  - type: input
+    id: firmware
+    attributes:
+      label: Firmware
+      placeholder: e.g. 9.60
+    validations:
+      required: true
+  - type: input
+    id: monitor
+    attributes:
+      label: Monitor or TV (model) and its FreeSync range over HDMI, if you know it
+      placeholder: e.g. AOC 24G2, FreeSync 48-144 Hz
+    validations:
+      required: true
+  - type: input
+    id: connection
+    attributes:
+      label: Connection
+      description: Which HDMI input of the monitor, the cable, any adapter or switch in between
+  - type: textarea
+    id: notification
+    attributes:
+      label: What the notification said
+      description: After sending vrr-on.elf, and after vrr-probe.elf
+    validations:
+      required: true
+  - type: textarea
+    id: what-happens
+    attributes:
+      label: What happens
+      description: Which game, its frame rate, whether the monitor's refresh rate follows it
+  - type: textarea
+    id: probe-report
+    attributes:
+      label: /data/vrr-probe.txt
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: on-report
+    attributes:
+      label: /data/ps5-vrr-unlock.txt (if there is one)
+      render: text
